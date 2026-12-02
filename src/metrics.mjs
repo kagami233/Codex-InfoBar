@@ -64,6 +64,7 @@ const trigger = (payload) => {
 export function parseRollout(text, {
   threadId = null, now = Date.now(), compactLimitTokens = null,
   compactLimitScope = "total", historyComplete = false,
+  previousCompactions = [], onCompactions,
 } = {}) {
   let model = null;
   let compactionCwd = null, growthBaseline = null, usageModel = null, usageWindow = null;
@@ -226,9 +227,10 @@ export function parseRollout(text, {
   // reliable linkage, so combining the two streams would require guessing.
   // Only notification-only legacy logs use context_compacted for the count.
   // Never count response_item.compaction (an internal model response).
+  const candidates = [...previousCompactions, ...completions];
   const unique = [];
-  const hasPersistedCompletions = completions.some((item) => item.canonical);
-  for (const item of completions.filter((item) => !hasPersistedCompletions || item.canonical)) {
+  const hasPersistedCompletions = candidates.some((item) => item.canonical);
+  for (const item of candidates.filter((item) => !hasPersistedCompletions || item.canonical)) {
     const match = unique.find((other) =>
       (item.id && other.id && item.id === other.id) ||
       (!item.id && !other.id && item.at !== null && other.at !== null && item.at === other.at));
@@ -236,6 +238,7 @@ export function parseRollout(text, {
       if (match.trigger === "unknown") match.trigger = item.trigger;
     } else unique.push({ ...item });
   }
+  onCompactions?.(unique);
   const used = compactionAfterUsage ? null : number(last?.total_tokens) ?? (
     number(last?.input_tokens) !== null && number(last?.output_tokens) !== null
       ? last.input_tokens + last.output_tokens : null);
