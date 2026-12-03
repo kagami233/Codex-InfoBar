@@ -7,16 +7,29 @@ import { parseRollout } from './metrics.mjs';
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 1024 * 1024;
+const MAX_COMPACTED_CHARS = 64 * MAX_HEADER_BYTES;
+// Rollout envelopes place the type before the potentially large payload.
+const RECORD_HEADER = /^\s*\{[^{}]*?"type"\s*:\s*"([\w./-]+)"\s*[,}]/;
+const EVENT_PAYLOAD = /^\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([\w./-]+)"\s*[,}]/;
 const TELEMETRY = new Set(['session_meta', 'turn_context', 'compacted', 'context_compacted', 'token_usage_record', 'token_count', 'task_started', 'task_complete', 'task_completed', 'task_aborted', 'turn_aborted', 'account/rateLimits/updated']);
 const FIELDS = ['cwd','compaction_tokens_before','id','type','thread_id','turn_id','response_id','model','started_at','completed_at','duration_ms','model_context_window','usage','thread_token_usage','turn_token_usage','info','rate_limits','rateLimits','rate_limits_by_limit_id','rateLimitsByLimitId','window_number','window_id','compaction_response_id','compaction_id','automatic','trigger','reason','mode'];
 
-async function telemetryText(file, size) {
+async function telemetryText(file, size, threadId) {
   const lines = [];
-  let pending = '', dropping = false, retained = 0;
+  let pending = '', dropping = false, limit = MAX_HEADER_BYTES, retained = 0;
+  let firstRecord = true, childStart = null;
   function accept(line) {
     if (!line.trim()) return;
     let e;
     try { e = JSON.parse(line); } catch { lines.push('{invalid'); return; }
+    if (firstRecord) {
+      firstRecord = false;
+      const start = e.payload?.subagent_history_start_ordinal;
+      if (e.type === 'session_meta' && e.payload?.id === threadId &&
+          Number.isSafeInteger(start) && start >= 0) childStart = start;
+    } else if (childStart !== null && (!Number.isSafeInteger(e.ordinal) || e.ordinal < childStart)) {
+      return;
+    }
     const type = e.type === 'event_msg' ? e.payload?.type : e.type;
     if (!TELEMETRY.has(type) || !e.payload) return;
     const payload = Object.fromEntries(FIELDS.filter(k => Object.hasOwn(e.payload, k)).map(k => [k, e.payload[k]]));
@@ -29,19 +42,33 @@ async function telemetryText(file, size) {
     if (retained > MAX_BYTES) throw new Error('统计事件本身超过 64 MiB，暂无法完整处理。');
     lines.push(text);
   }
+  function append(part) {
+    if (dropping) return;
+    pending += part;
+    if (pending.length <= limit) return;
+    const prefix = pending.slice(0, 1024);
+    const header = RECORD_HEADER.exec(prefix);
+    const type = header?.[1] === 'event_msg' ? EVENT_PAYLOAD.exec(prefix.slice(header[0].length))?.[1] : header?.[1];
+    if (type === 'compacted' && limit === MAX_HEADER_BYTES) {
+      limit = MAX_COMPACTED_CHARS;
+      return;
+    }
+    // A large tool response cannot contain a top-level completion event.
+    if (!type || TELEMETRY.has(type)) {
+      lines.push(JSON.stringify({ type: 'hud_oversized_record', payload: {} }));
+    }
+    pending = '';
+    dropping = true;
+  }
   if (!size) return '';
   for await (const chunk of createReadStream(file, { encoding:'utf8', highWaterMark:65536, end:size-1 })) {
     let start = 0, end;
     while ((end = chunk.indexOf('\n', start)) !== -1) {
-      const part = chunk.slice(start, end);
-      if (!dropping && pending.length + part.length <= MAX_HEADER_BYTES) accept(pending + part);
-      else lines.push(JSON.stringify({type:'hud_oversized_record',payload:{}}));
-      pending = ''; dropping = false; start = end + 1;
+      append(chunk.slice(start, end));
+      if (!dropping) accept(pending);
+      pending = ''; dropping = false; limit = MAX_HEADER_BYTES; start = end + 1;
     }
-    if (!dropping) {
-      pending += chunk.slice(start);
-      if (pending.length > MAX_HEADER_BYTES) { pending = ''; dropping = true; }
-    }
+    append(chunk.slice(start));
   }
   // A trailing partial JSONL write is ignored by the parser as before.
   if (pending) accept(pending);
@@ -85,6 +112,10 @@ export class RolloutReader {
   }
 
   async locate(threadId) {
+    return (await this.locateSegments(threadId))[0].file;
+  }
+
+  async locateSegments(threadId) {
     threadId = validateThreadId(threadId);
     const now = Date.now();
     let indexed = this.paths.get(threadId);
@@ -112,20 +143,26 @@ export class RolloutReader {
     if (matches.length > 1 && matches[0].stat.mtimeMs === matches[1].stat.mtimeMs) {
       throw new Error('同一聊天的多个记录片段更新时间相同，暂时无法确定当前片段。');
     }
-    // Same-thread files can contain diverging sequences at identical ordinals.
-    // Select the freshest validated fragment; do not merge branches as history.
-    return matches[0].file;
+    return matches;
   }
 
   async snapshot(threadId, options = {}) {
     threadId = validateThreadId(threadId);
-    const file = await this.locate(threadId);
-    const stat = await fs.stat(file);
-    const key = `${file}:${stat.mtimeMs}:${stat.size}`;
+    const segments = await this.locateSegments(threadId);
+    const [{ file, stat }, ...previous] = segments;
+    const key = JSON.stringify(segments.map(segment => [segment.file, segment.stat.mtimeMs, segment.stat.size]));
     let cache = this.cache.get(threadId);
     if (!cache || cache.key !== key) {
-      const text = await telemetryText(file, stat.size);
-      cache = { key, text };
+      const text = await telemetryText(file, stat.size, threadId);
+      const previousCompactions = [];
+      let previousComplete = true;
+      for (const segment of previous.reverse()) {
+        const history = await telemetryText(segment.file, segment.stat.size, threadId);
+        const snapshot = parseRollout(history, { threadId, historyComplete: true,
+          onCompactions: events => { for (const event of events) previousCompactions.push(event); } });
+        previousComplete &&= snapshot.compactionHistoryComplete;
+      }
+      cache = { key, text, previousCompactions, previousComplete };
       this.cache.delete(threadId);
       this.cache.set(threadId, cache);
       // Keep multiple windows warm, with a shared bound on retained telemetry.
@@ -136,6 +173,7 @@ export class RolloutReader {
         this.cache.delete(oldest);
       }
     }
-    return parseRollout(cache.text, { ...options, threadId, historyComplete: false });
+    return parseRollout(cache.text, { ...options, threadId,
+      historyComplete: cache.previousComplete, previousCompactions: cache.previousCompactions });
   }
 }

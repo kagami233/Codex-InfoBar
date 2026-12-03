@@ -28,17 +28,34 @@ async function write(dir, name, text, age) {
   return file;
 }
 
-test('reads newest same-thread suffix fragment and labels counts as observed', async (t) => {
+test('merges deduplicated compactions across same-thread fragments and marks clean history complete', async (t) => {
   const { home, dir } = await fixture(t);
-  await write(dir, `rollout-2026-10-30T00-00-00-${id}.jsonl`, data(id), 10000);
+  await write(dir, `rollout-2026-10-30T00-00-00-${id}.jsonl`, data(id, 1, 100), 10000);
   const latest = await write(dir, `rollout-2026-10-30T00-01-00-${id}_${suffix}.jsonl`, data(id, 2, 200), 5000);
   const reader = new RolloutReader({ codexHome: home });
   assert.equal(await reader.locate(id), latest);
-  const snapshot = await reader.snapshot(id, { historyComplete: true });
+  const snapshot = await reader.snapshot(id);
   assert.equal(snapshot.compactionCount, 2);
   assert.equal(snapshot.contextUsedTokens, 210);
-  assert.equal(snapshot.historyComplete, false);
-  assert.equal(snapshot.compactionCountScope, 'observed');
+  assert.equal(snapshot.historyComplete, true);
+  assert.equal(snapshot.compactionHistoryComplete, true);
+  assert.equal(snapshot.compactionCountScope, 'complete');
+});
+
+test('reads oversized compacted records and ignores oversized non-telemetry tool outputs', async (t) => {
+  const { home, dir } = await fixture(t);
+  const rows = [
+    { type: 'session_meta', ordinal: 0, payload: { id } },
+    { type: 'compacted', ordinal: 1, payload: { compaction_id: 'big-1', window_number: 1, replacement_history: [{ text: 'x'.repeat(1024 * 1024 + 128) }] } },
+    { type: 'response_item', ordinal: 2, payload: { type: 'function_call_output', output: 'y'.repeat(1024 * 1024 + 128) } },
+    { type: 'event_msg', timestamp: '2026-10-30T00:00:00Z', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 200, output_tokens: 10, cached_input_tokens: 80, total_tokens: 210 }, model_context_window: 1000 } } },
+  ].map(JSON.stringify).join('\n') + '\n';
+  await write(dir, `rollout-2026-10-30T00-00-00-${id}.jsonl`, rows, 1000);
+  const reader = new RolloutReader({ codexHome: home });
+  const snapshot = await reader.snapshot(id);
+  assert.equal(snapshot.compactionCount, 1);
+  assert.equal(snapshot.compactionHistoryComplete, true);
+  assert.equal(snapshot.contextUsedTokens, 210);
 });
 
 test('filename match never substitutes for session metadata identity', async (t) => {
